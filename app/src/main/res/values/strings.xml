@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">LT Video Downloader</string>
+    <string name="developer_name">LT Tapu Sutradhar</string>
+    <string name="share_prompt_title">Share a Video to Download</string>
+    <string name="share_prompt_subtitle">Open a supported video and share it directly to LT Video Downloader.</string>
+    <string name="notif_channel_downloads_name">Video Downloads</string>
+    <string name="notif_channel_downloads_desc">Progress, completion, and status alerts for video downloads.</string>
+</resources>
