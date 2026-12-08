@@ -95,6 +95,22 @@ interface DownloadDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertHistory(history: DownloadHistoryEntity)
 
+    // Queue
+    @Query("SELECT * FROM download_queue ORDER BY priority DESC, enqueuedAt ASC")
+    fun observeQueue(): Flow<List<DownloadQueueEntity>>
+
+    @Query("SELECT * FROM download_queue WHERE queueState IN ('PENDING', 'ACTIVE') ORDER BY priority DESC, enqueuedAt ASC")
+    suspend fun getPendingQueue(): List<DownloadQueueEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertQueueItem(item: DownloadQueueEntity)
+
+    @Query("UPDATE download_queue SET queueState = :state, lastAttemptAt = :attemptAt WHERE downloadId = :downloadId")
+    suspend fun updateQueueState(downloadId: String, state: String, attemptAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM download_queue WHERE downloadId = :downloadId")
+    suspend fun deleteQueueItem(downloadId: String)
+
     // Settings mirror
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSettings(settings: SettingsEntity)

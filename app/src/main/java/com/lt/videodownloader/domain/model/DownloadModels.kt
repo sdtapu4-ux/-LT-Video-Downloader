@@ -24,20 +24,20 @@ sealed class DownloadError(
     val recoverable: Boolean = true,
 ) {
     data class InvalidUrl(
-        override val message: String = "The shared text does not contain a valid web video link.",
-    ) : DownloadError("Invalid URL", message, recoverable = false)
+        override val message: String = "This video link is invalid.",
+    ) : DownloadError("Invalid Link", message, recoverable = false)
 
     data class UnsupportedSource(
-        override val message: String = "This source does not provide an authorized downloadable video stream.",
+        override val message: String = "This source is not supported yet.",
     ) : DownloadError("Unsupported Source", message, recoverable = false)
 
     data class DownloadNotPermitted(
-        override val message: String = "Downloading is restricted by the source platform or requires authorization.",
-    ) : DownloadError("Download Not Permitted", message, recoverable = false)
+        override val message: String = "External downloading is not available for this source.",
+    ) : DownloadError("Restricted Download", message, recoverable = false)
 
     data class NetworkUnavailable(
-        override val message: String = "No active internet connection or Wi-Fi required by your settings.",
-    ) : DownloadError("Network Unavailable", message, recoverable = true)
+        override val message: String = "Please check your internet connection.",
+    ) : DownloadError("Network Error", message, recoverable = true)
 
     data class ServerError(
         val code: Int,
@@ -45,8 +45,8 @@ sealed class DownloadError(
     ) : DownloadError("Server Error ($code)", message, recoverable = true)
 
     data class StorageFull(
-        override val message: String = "Insufficient device storage space available for this video.",
-    ) : DownloadError("Storage Full", message, recoverable = false)
+        override val message: String = "Not enough storage space.",
+    ) : DownloadError("Storage Error", message, recoverable = false)
 
     data class PermissionDenied(
         override val message: String = "Required permission was denied. Please enable it in system settings.",
@@ -57,8 +57,8 @@ sealed class DownloadError(
     ) : DownloadError("Download Interrupted", message, recoverable = true)
 
     data class ResumeUnavailable(
-        override val message: String = "The server does not support resumable range requests. Restarting from the beginning.",
-    ) : DownloadError("Resume Unavailable", message, recoverable = true)
+        override val message: String = "This server does not support download resuming.",
+    ) : DownloadError("Resume Error", message, recoverable = true)
 
     data class InvalidFile(
         override val message: String = "Downloaded file failed integrity verification or appeared corrupted.",

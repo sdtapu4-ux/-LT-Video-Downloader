@@ -92,8 +92,9 @@ class DownloadEngine(
         )
 
         downloadRepository.upsertDownload(entity)
+        downloadRepository.enqueueQueueItem(id, priority = 0, state = "PENDING")
         notificationHelper.notifyStarted(id, videoInfo.title, settings.notificationsEnabled)
-        scheduler.enqueue(id, wifiOnly = settings.wifiOnly)
+        dispatchNextQueuedIfCapacity()
         return Result.success(id)
     }
 
@@ -103,9 +104,11 @@ class DownloadEngine(
         val current = downloadRepository.getDownload(id) ?: return
         if (current.status == DownloadStatus.DOWNLOADING || current.status == DownloadStatus.QUEUED) {
             downloadRepository.updateStatus(id, DownloadStatus.PAUSED, null)
+            downloadRepository.updateQueueState(id, "PAUSED")
             val settings = settingsRepository.settings.first()
             val percent = (current.downloadProgress * 100).toInt()
             notificationHelper.notifyPaused(id, current.title, percent, settings.notificationsEnabled)
+            dispatchNextQueuedIfCapacity()
         }
     }
 
@@ -113,18 +116,18 @@ class DownloadEngine(
         activeSignals.remove(id)
         val current = downloadRepository.getDownload(id) ?: return
         if (current.status == DownloadStatus.PAUSED || current.status == DownloadStatus.FAILED) {
-            val settings = settingsRepository.settings.first()
             downloadRepository.updateStatus(id, DownloadStatus.QUEUED, null)
-            scheduler.enqueue(id, wifiOnly = settings.wifiOnly)
+            downloadRepository.enqueueQueueItem(id, priority = 1, state = "PENDING")
+            dispatchNextQueuedIfCapacity()
         }
     }
 
     suspend fun retryDownload(id: String) {
         activeSignals.remove(id)
-        val current = downloadRepository.getDownload(id) ?: return
-        val settings = settingsRepository.settings.first()
+        downloadRepository.getDownload(id) ?: return
         downloadRepository.updateStatus(id, DownloadStatus.QUEUED, null)
-        scheduler.enqueue(id, wifiOnly = settings.wifiOnly)
+        downloadRepository.enqueueQueueItem(id, priority = 1, state = "PENDING")
+        dispatchNextQueuedIfCapacity()
     }
 
     suspend fun cancelDownload(id: String) {
@@ -138,8 +141,11 @@ class DownloadEngine(
             }
             downloadRepository.updateStatus(id, DownloadStatus.CANCELLED, "Cancelled by user")
             downloadRepository.deleteDownload(id)
+        } else {
+            downloadRepository.removeQueueItem(id)
         }
         notificationHelper.cancelNotification(id)
+        dispatchNextQueuedIfCapacity()
     }
 
     suspend fun deleteDownload(entity: DownloadEntity) {
@@ -150,19 +156,62 @@ class DownloadEngine(
         storageHelper.deleteLocalFile(entity.localFileUri, entity.localFilePath)
         downloadRepository.deleteDownload(entity.id)
         notificationHelper.cancelNotification(entity.id)
+        dispatchNextQueuedIfCapacity()
     }
 
     suspend fun pauseAll() {
         val active = downloadRepository.getActiveDownloadsList()
         for (item in active) {
-            pauseDownload(item.id)
+            activeSignals[item.id] = ControlSignal.PAUSE
+            scheduler.cancel(item.id)
+            downloadRepository.updateStatus(item.id, DownloadStatus.PAUSED, null)
+            downloadRepository.updateQueueState(item.id, "PAUSED")
         }
     }
 
     suspend fun resumeAll() {
         val paused = downloadRepository.getPausedDownloadsList()
         for (item in paused) {
-            resumeDownload(item.id)
+            activeSignals.remove(item.id)
+            downloadRepository.updateStatus(item.id, DownloadStatus.QUEUED, null)
+            downloadRepository.enqueueQueueItem(item.id, priority = 0, state = "PENDING")
+        }
+        dispatchNextQueuedIfCapacity()
+    }
+
+    suspend fun restorePendingDownloadsOnStartup() {
+        val allActive = downloadRepository.getActiveDownloadsList()
+        for (item in allActive) {
+            if (item.status == DownloadStatus.DOWNLOADING) {
+                downloadRepository.updateStatus(item.id, DownloadStatus.QUEUED, null)
+            }
+            downloadRepository.enqueueQueueItem(item.id, priority = 0, state = "PENDING")
+        }
+        dispatchNextQueuedIfCapacity()
+    }
+
+    suspend fun dispatchNextQueuedIfCapacity() {
+        val settings = settingsRepository.settings.first()
+        val limit = settings.effectiveSimultaneousDownloads
+        val activeEntities = downloadRepository.getActiveDownloadsList()
+        val currentlyDownloadingCount = activeEntities.count { it.status == DownloadStatus.DOWNLOADING }
+        val activeQueueCount = downloadRepository.getPendingQueueItems().count { it.queueState == "ACTIVE" }
+        val runningCount = maxOf(currentlyDownloadingCount, activeQueueCount)
+        var availableSlots = (limit - runningCount).coerceAtLeast(0)
+        if (availableSlots == 0) return
+
+        val pendingQueue = downloadRepository.getPendingQueueItems()
+            .filter { it.queueState == "PENDING" }
+        for (queueItem in pendingQueue) {
+            if (availableSlots <= 0) break
+            val entity = downloadRepository.getDownload(queueItem.downloadId)
+            if (entity == null || entity.status != DownloadStatus.QUEUED) {
+                downloadRepository.removeQueueItem(queueItem.downloadId)
+                continue
+            }
+            downloadRepository.updateQueueState(queueItem.downloadId, "ACTIVE")
+            scheduler.enqueue(queueItem.downloadId, wifiOnly = settings.wifiOnly)
+            availableSlots--
         }
     }
 
@@ -171,12 +220,17 @@ class DownloadEngine(
         onForegroundUpdate: (suspend (ForegroundInfo) -> Unit)? = null,
     ): DownloadExecutionOutcome = withContext(Dispatchers.IO) {
         val entity = downloadRepository.getDownload(downloadId)
-            ?: return@withContext DownloadExecutionOutcome.CANCELLED
+            ?: run {
+                downloadRepository.removeQueueItem(downloadId)
+                return@withContext DownloadExecutionOutcome.CANCELLED
+            }
 
         if (entity.status == DownloadStatus.CANCELLED) {
+            downloadRepository.removeQueueItem(downloadId)
             return@withContext DownloadExecutionOutcome.CANCELLED
         }
         if (activeSignals[downloadId] == ControlSignal.PAUSE || entity.status == DownloadStatus.PAUSED) {
+            downloadRepository.updateQueueState(downloadId, "PAUSED")
             return@withContext DownloadExecutionOutcome.PAUSED
         }
 
@@ -184,21 +238,27 @@ class DownloadEngine(
         if (!isNetworkSatisfied(settings.wifiOnly)) {
             val reason = DownloadError.NetworkUnavailable().message
             downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, reason)
+            downloadRepository.updateQueueState(downloadId, "FAILED")
             notificationHelper.notifyFailed(downloadId, entity.title, reason, settings.notificationsEnabled)
+            dispatchNextQueuedIfCapacity()
             return@withContext if (settings.autoRetry) DownloadExecutionOutcome.RETRYABLE_FAILURE else DownloadExecutionOutcome.PERMANENT_FAILURE
         }
 
         if (!storageHelper.hasEnoughStorage(entity.fileSizeBytes)) {
             val reason = DownloadError.StorageFull().message
             downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, reason)
+            downloadRepository.updateQueueState(downloadId, "FAILED")
             notificationHelper.notifyFailed(downloadId, entity.title, reason, settings.notificationsEnabled)
+            dispatchNextQueuedIfCapacity()
             return@withContext DownloadExecutionOutcome.PERMANENT_FAILURE
         }
 
         val partialFile = storageHelper.createUniquePartialFile(downloadId, entity.fileName)
         var existingBytes = if (partialFile.exists() && entity.supportsRange) partialFile.length() else 0L
+        var effectiveSupportsRange = entity.supportsRange
 
         downloadRepository.updateStatus(downloadId, DownloadStatus.DOWNLOADING, null)
+        downloadRepository.updateQueueState(downloadId, "ACTIVE")
         onForegroundUpdate?.invoke(
             createForegroundInfo(
                 downloadId = downloadId,
@@ -227,13 +287,15 @@ class DownloadEngine(
                     // Range invalid/stale; restart cleanly
                     partialFile.delete()
                     existingBytes = 0L
-                    throw IOException("Range mismatch; retrying from start.")
+                    throw IOException(DownloadError.ResumeUnavailable().message)
                 }
 
                 if (!resp.isSuccessful && resp.code != 206) {
                     val serverErr = DownloadError.ServerError(resp.code)
                     downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, serverErr.message)
+                    downloadRepository.updateQueueState(downloadId, "FAILED")
                     notificationHelper.notifyFailed(downloadId, entity.title, serverErr.message, settings.notificationsEnabled)
+                    dispatchNextQueuedIfCapacity()
                     val retryable = resp.code >= 500 || resp.code == 429
                     return@withContext if (retryable && settings.autoRetry) {
                         DownloadExecutionOutcome.RETRYABLE_FAILURE
@@ -243,8 +305,21 @@ class DownloadEngine(
                 }
 
                 val isResumed = resp.code == 206 && existingBytes > 0L
-                if (!isResumed) {
+                if (!isResumed && existingBytes > 0L) {
+                    // Server returned 200 instead of 206; reset partial file cleanly to prevent corruption
+                    partialFile.delete()
                     existingBytes = 0L
+                    effectiveSupportsRange = false
+                    downloadRepository.upsertDownload(
+                        entity.copy(
+                            supportsRange = false,
+                            downloadedBytes = 0L,
+                            downloadProgress = 0f,
+                            errorMessage = DownloadError.ResumeUnavailable().message,
+                            status = DownloadStatus.DOWNLOADING,
+                            updatedAt = System.currentTimeMillis(),
+                        )
+                    )
                 }
 
                 val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -278,11 +353,15 @@ class DownloadEngine(
                                         speedBytesPerSec = 0L,
                                         status = DownloadStatus.PAUSED,
                                     )
+                                    downloadRepository.updateQueueState(downloadId, "PAUSED")
+                                    dispatchNextQueuedIfCapacity()
                                     return@withContext DownloadExecutionOutcome.PAUSED
                                 }
                                 ControlSignal.CANCEL -> {
                                     output.flush()
                                     partialFile.delete()
+                                    downloadRepository.removeQueueItem(downloadId)
+                                    dispatchNextQueuedIfCapacity()
                                     return@withContext DownloadExecutionOutcome.CANCELLED
                                 }
                                 null -> Unit
@@ -328,7 +407,9 @@ class DownloadEngine(
                 if (!partialFile.exists() || partialFile.length() == 0L) {
                     val invalidErr = DownloadError.InvalidFile("Downloaded file is empty.")
                     downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, invalidErr.message)
+                    downloadRepository.updateQueueState(downloadId, "FAILED")
                     notificationHelper.notifyFailed(downloadId, entity.title, invalidErr.message, settings.notificationsEnabled)
+                    dispatchNextQueuedIfCapacity()
                     return@withContext DownloadExecutionOutcome.PERMANENT_FAILURE
                 }
 
@@ -345,7 +426,9 @@ class DownloadEngine(
                         status = DownloadStatus.FAILED,
                     )
                     downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, interruptedErr.message)
+                    downloadRepository.updateQueueState(downloadId, "FAILED")
                     notificationHelper.notifyFailed(downloadId, entity.title, interruptedErr.message, settings.notificationsEnabled)
+                    dispatchNextQueuedIfCapacity()
                     return@withContext if (settings.autoRetry) DownloadExecutionOutcome.RETRYABLE_FAILURE else DownloadExecutionOutcome.PERMANENT_FAILURE
                 }
 
@@ -371,11 +454,13 @@ class DownloadEngine(
                     speedBytesPerSec = 0L,
                     status = DownloadStatus.COMPLETED,
                     errorMessage = null,
+                    supportsRange = effectiveSupportsRange,
                     localFileUri = playableUri,
                     localFilePath = finalFile.absolutePath,
                     updatedAt = completedAt,
                 )
                 downloadRepository.upsertDownload(completedEntity)
+                downloadRepository.removeQueueItem(downloadId)
 
                 videoLibraryRepository.upsertVideo(
                     VideoEntity(
@@ -397,6 +482,7 @@ class DownloadEngine(
 
                 activeSignals.remove(downloadId)
                 notificationHelper.notifyCompleted(downloadId, entity.title, settings.notificationsEnabled)
+                dispatchNextQueuedIfCapacity()
                 DownloadExecutionOutcome.COMPLETED
             }
         } catch (ce: CancellationException) {
@@ -404,24 +490,34 @@ class DownloadEngine(
         } catch (se: SecurityException) {
             val reason = se.message ?: DownloadError.DownloadNotPermitted().message
             downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, reason)
+            downloadRepository.updateQueueState(downloadId, "FAILED")
             notificationHelper.notifyFailed(downloadId, entity.title, reason, settings.notificationsEnabled)
+            dispatchNextQueuedIfCapacity()
             DownloadExecutionOutcome.PERMANENT_FAILURE
         } catch (io: IOException) {
             if (activeSignals[downloadId] == ControlSignal.PAUSE) {
+                downloadRepository.updateQueueState(downloadId, "PAUSED")
+                dispatchNextQueuedIfCapacity()
                 return@withContext DownloadExecutionOutcome.PAUSED
             }
             if (activeSignals[downloadId] == ControlSignal.CANCEL) {
                 partialFile.delete()
+                downloadRepository.removeQueueItem(downloadId)
+                dispatchNextQueuedIfCapacity()
                 return@withContext DownloadExecutionOutcome.CANCELLED
             }
             val reason = io.message ?: DownloadError.DownloadInterrupted().message
             downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, reason)
+            downloadRepository.updateQueueState(downloadId, "FAILED")
             notificationHelper.notifyFailed(downloadId, entity.title, reason, settings.notificationsEnabled)
+            dispatchNextQueuedIfCapacity()
             if (settings.autoRetry) DownloadExecutionOutcome.RETRYABLE_FAILURE else DownloadExecutionOutcome.PERMANENT_FAILURE
         } catch (e: Exception) {
             val reason = e.message ?: "Unexpected download error."
             downloadRepository.updateStatus(downloadId, DownloadStatus.FAILED, reason)
+            downloadRepository.updateQueueState(downloadId, "FAILED")
             notificationHelper.notifyFailed(downloadId, entity.title, reason, settings.notificationsEnabled)
+            dispatchNextQueuedIfCapacity()
             DownloadExecutionOutcome.PERMANENT_FAILURE
         }
     }

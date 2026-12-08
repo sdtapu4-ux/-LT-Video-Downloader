@@ -154,6 +154,8 @@ class MainActivity : ComponentActivity() {
         if (received != null) {
             launchedViaShare = true
             sharedLinkViewModel.processSharedPayload(received.rawText)
+        } else {
+            sharedLinkViewModel.restorePendingShareIfNeeded()
         }
     }
 }
@@ -224,7 +226,7 @@ private fun MainAppShell(
 
     CinematicBackdrop(
         enableLighting = settings.effectiveLightingEnabled,
-        enableAnimation = !settings.reducedMotion && !settings.batterySaverMode,
+        enableAnimation = settings.effectiveAnimationsEnabled,
     ) {
         Scaffold(
             containerColor = androidx.compose.ui.graphics.Color.Transparent,
@@ -292,6 +294,7 @@ private fun MainAppShell(
                             uiState = completedState,
                             settings = settings,
                             onSelectSort = completedViewModel::setSortOption,
+                            onSearchQueryChange = completedViewModel::setSearchQuery,
                             onOpenVideo = { video ->
                                 onOpenVideo(video.localFileUri, video.localFilePath, video.title)
                             },

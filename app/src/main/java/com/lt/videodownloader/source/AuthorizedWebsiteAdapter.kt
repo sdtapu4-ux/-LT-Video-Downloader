@@ -20,9 +20,11 @@ class AuthorizedWebsiteAdapter(
     override fun getSourceName(): String = "Authorized Public Webpage"
 
     override suspend fun canHandle(url: String): Boolean = withContext(Dispatchers.IO) {
-        if (UnsupportedSourceAdapter.isYouTubeUrl(url)) return@withContext false
+        if (RestrictedSourceAdapter.isYouTubeUrl(url) ||
+            RestrictedSourceAdapter.isRestrictedStreamingHost(url)
+        ) return@withContext false
         try {
-            val (_, resp) = httpExecutor.executeWithSafeRedirects(url, method = "GET")
+            val (_, resp) = httpExecutor.executeWithSafeRedirects(url, method = "HEAD")
             resp.use {
                 val ct = it.header("Content-Type")?.lowercase() ?: ""
                 ct.contains("text/html") || ct.contains("application/xhtml")
@@ -80,8 +82,25 @@ class AuthorizedWebsiteAdapter(
                     match.groupValues.getOrNull(1)?.let { candidateUrls.add(it) }
                 }
 
+                // Explicit <a download href="..."> direct download links
+                val anchorDownloadRegex = Regex("""<a[^>]+download[^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                anchorDownloadRegex.findAll(html).forEach { match ->
+                    match.groupValues.getOrNull(1)?.let { candidateUrls.add(it) }
+                }
+
+                // JSON-LD VideoObject "contentUrl"
+                val contentUrlRegex = Regex(""""contentUrl"\s*:\s*"([^"]+)"""")
+                contentUrlRegex.findAll(html).forEach { match ->
+                    match.groupValues.getOrNull(1)?.let { candidateUrls.add(it) }
+                }
+
+                val filteredCandidates = candidateUrls.filterNot { candidate ->
+                    val lower = candidate.lowercase()
+                    lower.contains(".m3u8") || lower.contains(".mpd")
+                }
+
                 val qualities = mutableListOf<VideoQuality>()
-                for (rawCandidate in candidateUrls) {
+                for (rawCandidate in filteredCandidates) {
                     val resolved = resolveSafeUrl(finalUrl, rawCandidate) ?: continue
                     val directInfo = directMediaAdapter.getVideoInformation(resolved)
                     if (directInfo.isDownloadable) {
@@ -98,7 +117,7 @@ class AuthorizedWebsiteAdapter(
                         adapterType = "AuthorizedWebsiteAdapter",
                         thumbnailUrl = thumbnail,
                         supportStatus = SourceSupportStatus.UNSUPPORTED,
-                        statusMessage = "This webpage does not expose a publicly downloadable MP4 or WEBM video file.",
+                        statusMessage = "External downloading is not available for this webpage because no public MP4, WEBM, or MOV file was exposed.",
                         isDownloadable = false,
                     )
                 }

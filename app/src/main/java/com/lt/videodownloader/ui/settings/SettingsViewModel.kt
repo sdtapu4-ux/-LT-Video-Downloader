@@ -84,6 +84,10 @@ class SettingsViewModel(
         viewModelScope.launch { settingsRepository.updateSettings { it.copy(batterySaverMode = enabled) } }
     }
 
+    fun setLowEndDeviceMode(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.updateSettings { it.copy(lowEndDeviceMode = enabled) } }
+    }
+
     fun clearCache(): Long {
         val cleared = storageHelper.clearCache()
         refreshStorageStats()

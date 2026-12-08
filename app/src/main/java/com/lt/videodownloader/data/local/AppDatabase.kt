@@ -11,9 +11,10 @@ import androidx.room.TypeConverters
         DownloadEntity::class,
         DownloadHistoryEntity::class,
         VideoEntity::class,
+        DownloadQueueEntity::class,
         SettingsEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 @TypeConverters(RoomConverters::class)

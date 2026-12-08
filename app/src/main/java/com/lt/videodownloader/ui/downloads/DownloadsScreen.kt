@@ -320,8 +320,14 @@ private fun DownloadItemCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val remainingBytes = (entity.fileSizeBytes - entity.downloadedBytes).coerceAtLeast(0L)
             val sizeSummary = if (entity.fileSizeBytes > 0L) {
-                "${FormatUtils.formatBytes(entity.downloadedBytes)} / ${FormatUtils.formatBytes(entity.fileSizeBytes)}"
+                val base = "${FormatUtils.formatBytes(entity.downloadedBytes)} / ${FormatUtils.formatBytes(entity.fileSizeBytes)}"
+                if (entity.status != DownloadStatus.COMPLETED && remainingBytes > 0L) {
+                    "$base • ${FormatUtils.formatBytes(remainingBytes)} left"
+                } else {
+                    base
+                }
             } else {
                 FormatUtils.formatBytes(entity.downloadedBytes)
             }

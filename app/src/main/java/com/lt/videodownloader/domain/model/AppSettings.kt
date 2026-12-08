@@ -32,13 +32,17 @@ data class AppSettings(
     val enableLightingEffects: Boolean = true,
     val reducedMotion: Boolean = false,
     val batterySaverMode: Boolean = false,
+    val lowEndDeviceMode: Boolean = false,
 ) {
     val effective3DEnabled: Boolean
-        get() = enable3DEffects && !reducedMotion && !batterySaverMode
+        get() = enable3DEffects && !reducedMotion && !batterySaverMode && !lowEndDeviceMode
 
     val effectiveLightingEnabled: Boolean
-        get() = enableLightingEffects && !batterySaverMode
+        get() = enableLightingEffects && !batterySaverMode && !lowEndDeviceMode
+
+    val effectiveAnimationsEnabled: Boolean
+        get() = !reducedMotion && !batterySaverMode && !lowEndDeviceMode
 
     val effectiveSimultaneousDownloads: Int
-        get() = if (batterySaverMode) 1 else simultaneousDownloads.coerceIn(1, 4)
+        get() = if (batterySaverMode || lowEndDeviceMode) 1 else simultaneousDownloads.coerceIn(1, 4)
 }

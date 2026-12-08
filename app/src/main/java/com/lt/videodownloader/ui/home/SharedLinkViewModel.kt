@@ -28,6 +28,12 @@ class SharedLinkViewModel(
         }
     }
 
+    fun restorePendingShareIfNeeded() {
+        viewModelScope.launch {
+            sharedLinkRepository.restorePendingSessionIfIdle()
+        }
+    }
+
     fun selectQuality(qualityId: String) {
         sharedLinkRepository.selectQuality(qualityId)
     }
@@ -50,7 +56,9 @@ class SharedLinkViewModel(
     }
 
     fun dismissAnalysis() {
-        sharedLinkRepository.clearCurrentAnalysis()
+        viewModelScope.launch {
+            sharedLinkRepository.clearCurrentAnalysis()
+        }
     }
 
     class Factory(private val container: AppContainer) : ViewModelProvider.Factory {

@@ -5,14 +5,13 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
-import org.robolectric.Shadows
-import org.robolectric.shadows.ShadowNetworkCapabilities
 import com.lt.videodownloader.core.NetworkSecurityValidator
 import com.lt.videodownloader.core.NotificationHelper
 import com.lt.videodownloader.core.SafeHttpExecutor
 import com.lt.videodownloader.core.StorageHelper
 import com.lt.videodownloader.data.local.AppDatabase
 import com.lt.videodownloader.data.local.SettingsDataStore
+import com.lt.videodownloader.data.local.VideoEntity
 import com.lt.videodownloader.data.repository.DownloadRepository
 import com.lt.videodownloader.data.repository.SettingsRepository
 import com.lt.videodownloader.data.repository.VideoLibraryRepository
@@ -23,8 +22,15 @@ import com.lt.videodownloader.domain.model.VideoQuality
 import com.lt.videodownloader.downloader.DownloadEngine
 import com.lt.videodownloader.downloader.DownloadExecutionOutcome
 import com.lt.videodownloader.downloader.DownloadScheduler
+import com.lt.videodownloader.ui.completed.CompletedViewModel
+import com.lt.videodownloader.ui.completed.VideoSortOption
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.Buffer
@@ -39,7 +45,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import java.io.File
 
 private class FakeDownloadScheduler(context: Context) : DownloadScheduler(context) {
@@ -66,6 +74,7 @@ class DownloadEngineIntegrationTest {
     private lateinit var storageHelper: StorageHelper
     private lateinit var downloadRepository: DownloadRepository
     private lateinit var videoLibraryRepository: VideoLibraryRepository
+    private lateinit var settingsRepository: SettingsRepository
     private lateinit var engine: DownloadEngine
 
     @Before
@@ -87,7 +96,7 @@ class DownloadEngineIntegrationTest {
         storageHelper = StorageHelper(context)
         downloadRepository = DownloadRepository(database.downloadDao())
         videoLibraryRepository = VideoLibraryRepository(database.downloadDao())
-        val settingsRepo = SettingsRepository(SettingsDataStore(context), database.downloadDao())
+        settingsRepository = SettingsRepository(SettingsDataStore(context), database.downloadDao())
         val security = NetworkSecurityValidator(allowLoopbackForTesting = true)
         val executor = SafeHttpExecutor(security)
 
@@ -95,7 +104,7 @@ class DownloadEngineIntegrationTest {
             context = context,
             downloadRepository = downloadRepository,
             videoLibraryRepository = videoLibraryRepository,
-            settingsRepository = settingsRepo,
+            settingsRepository = settingsRepository,
             storageHelper = storageHelper,
             notificationHelper = NotificationHelper(context),
             httpExecutor = executor,
@@ -107,6 +116,32 @@ class DownloadEngineIntegrationTest {
     fun tearDown() {
         mockServer.shutdown()
         database.close()
+    }
+
+    private fun buildSampleVideo(url: String, title: String = "Sample 720p Video", size: Long = 1024L): Pair<VideoInformation, VideoQuality> {
+        val quality = VideoQuality(
+            id = "720p",
+            label = "720p HD",
+            resolution = "1280x720",
+            format = "MP4",
+            mimeType = "video/mp4",
+            fileSizeBytes = size,
+            estimatedTimeSeconds = 1L,
+            downloadUrl = url,
+            supportsRange = true,
+        )
+        val info = VideoInformation(
+            sourceUrl = url,
+            normalizedUrl = url,
+            title = title,
+            sourceName = "Mock Host",
+            adapterType = "DirectMediaAdapter",
+            supportStatus = SourceSupportStatus.AUTHORIZED,
+            statusMessage = "Authorized",
+            qualities = listOf(quality),
+            isDownloadable = true,
+        )
+        return info to quality
     }
 
     @Test
@@ -121,36 +156,17 @@ class DownloadEngineIntegrationTest {
         )
 
         val videoUrl = mockServer.url("/media/sample_720p.mp4").toString()
-        val quality = VideoQuality(
-            id = "720p",
-            label = "720p HD",
-            resolution = "1280x720",
-            format = "MP4",
-            mimeType = "video/mp4",
-            fileSizeBytes = payloadBytes.size.toLong(),
-            estimatedTimeSeconds = 1L,
-            downloadUrl = videoUrl,
-            supportsRange = true,
-        )
-        val info = VideoInformation(
-            sourceUrl = videoUrl,
-            normalizedUrl = videoUrl,
-            title = "Sample 720p Video",
-            sourceName = "Mock Host",
-            adapterType = "DirectMediaAdapter",
-            supportStatus = SourceSupportStatus.AUTHORIZED,
-            statusMessage = "Authorized",
-            qualities = listOf(quality),
-            isDownloadable = true,
-        )
+        val (info, quality) = buildSampleVideo(videoUrl, size = payloadBytes.size.toLong())
 
         val enqueueResult = engine.startNewDownload(info, quality)
         assertTrue(enqueueResult.isSuccess)
         val downloadId = enqueueResult.getOrThrow()
         assertTrue(fakeScheduler.enqueuedIds.contains(downloadId))
+        assertEquals(1, downloadRepository.getPendingQueueItems().size)
 
         val outcome = engine.executeDownload(downloadId)
         assertEquals(DownloadExecutionOutcome.COMPLETED, outcome)
+        assertEquals(0, downloadRepository.getPendingQueueItems().size)
 
         val savedDownload = downloadRepository.getDownload(downloadId)
         assertNotNull(savedDownload)
@@ -174,28 +190,7 @@ class DownloadEngineIntegrationTest {
         val secondHalf = fullPayload.copyOfRange(1024, 2048)
 
         val videoUrl = mockServer.url("/media/resumable.mp4").toString()
-        val quality = VideoQuality(
-            id = "1080p",
-            label = "1080p Full HD",
-            resolution = "1920x1080",
-            format = "MP4",
-            mimeType = "video/mp4",
-            fileSizeBytes = fullPayload.size.toLong(),
-            estimatedTimeSeconds = 1L,
-            downloadUrl = videoUrl,
-            supportsRange = true,
-        )
-        val info = VideoInformation(
-            sourceUrl = videoUrl,
-            normalizedUrl = videoUrl,
-            title = "Resumable Video",
-            sourceName = "Mock Host",
-            adapterType = "DirectMediaAdapter",
-            supportStatus = SourceSupportStatus.AUTHORIZED,
-            statusMessage = "Authorized",
-            qualities = listOf(quality),
-            isDownloadable = true,
-        )
+        val (info, quality) = buildSampleVideo(videoUrl, title = "Resumable Video", size = fullPayload.size.toLong())
 
         val downloadId = engine.startNewDownload(info, quality).getOrThrow()
         val entity = downloadRepository.getDownload(downloadId)!!
@@ -239,29 +234,70 @@ class DownloadEngineIntegrationTest {
     }
 
     @Test
+    fun `resume when server ignores Range and returns HTTP 200 restarts cleanly without file corruption`() = runTest {
+        val fullPayload = ByteArray(2048) { (it % 61).toByte() }
+        val stalePartial = ByteArray(512) { 0x7F }
+
+        val videoUrl = mockServer.url("/media/no_range_restart.mp4").toString()
+        val (info, quality) = buildSampleVideo(videoUrl, title = "No Range Restart", size = fullPayload.size.toLong())
+
+        val downloadId = engine.startNewDownload(info, quality).getOrThrow()
+        val entity = downloadRepository.getDownload(downloadId)!!
+        val partialFile = storageHelper.createUniquePartialFile(downloadId, entity.fileName)
+        partialFile.writeBytes(stalePartial)
+
+        engine.pauseDownload(downloadId)
+
+        // Server returns 200 full body instead of 206 Partial Content
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "video/mp4")
+                .setHeader("Content-Length", fullPayload.size.toString())
+                .setBody(Buffer().write(fullPayload))
+        )
+
+        engine.resumeDownload(downloadId)
+        val outcome = engine.executeDownload(downloadId)
+        assertEquals(DownloadExecutionOutcome.COMPLETED, outcome)
+
+        val completed = downloadRepository.getDownload(downloadId)!!
+        val finalBytes = File(completed.localFilePath!!).readBytes()
+        assertArrayEquals(fullPayload, finalBytes)
+        assertFalse(completed.supportsRange)
+    }
+
+    @Test
+    fun `queue respects concurrency cap and restores pending items after restart`() = runTest {
+        settingsRepository.updateSettings { it.copy(simultaneousDownloads = 1) }
+
+        val (info1, q1) = buildSampleVideo(mockServer.url("/media/q1.mp4").toString(), title = "First Queued")
+        val (info2, q2) = buildSampleVideo(mockServer.url("/media/q2.mp4").toString(), title = "Second Queued")
+
+        val id1 = engine.startNewDownload(info1, q1).getOrThrow()
+        val id2 = engine.startNewDownload(info2, q2).getOrThrow()
+
+        // Only first download should be dispatched immediately due to concurrency = 1
+        assertEquals(listOf(id1), fakeScheduler.enqueuedIds)
+
+        val queueItems = downloadRepository.getPendingQueueItems()
+        assertEquals(2, queueItems.size)
+        assertEquals("ACTIVE", queueItems.first { it.downloadId == id1 }.queueState)
+        assertEquals("PENDING", queueItems.first { it.downloadId == id2 }.queueState)
+
+        // Simulate app restart when id1 was mid-download
+        downloadRepository.updateStatus(id1, DownloadStatus.DOWNLOADING, null)
+        fakeScheduler.enqueuedIds.clear()
+
+        engine.restorePendingDownloadsOnStartup()
+        assertEquals(DownloadStatus.QUEUED, downloadRepository.getDownload(id1)?.status)
+        assertEquals(listOf(id1), fakeScheduler.enqueuedIds)
+    }
+
+    @Test
     fun `cancel download removes partial file and database entry`() = runTest {
         val videoUrl = mockServer.url("/media/cancel_me.mp4").toString()
-        val quality = VideoQuality(
-            id = "480p",
-            label = "480p",
-            resolution = "854x480",
-            format = "MP4",
-            mimeType = "video/mp4",
-            fileSizeBytes = 4096L,
-            estimatedTimeSeconds = 1L,
-            downloadUrl = videoUrl,
-        )
-        val info = VideoInformation(
-            sourceUrl = videoUrl,
-            normalizedUrl = videoUrl,
-            title = "Cancel Test",
-            sourceName = "Mock Host",
-            adapterType = "DirectMediaAdapter",
-            supportStatus = SourceSupportStatus.AUTHORIZED,
-            statusMessage = "Authorized",
-            qualities = listOf(quality),
-            isDownloadable = true,
-        )
+        val (info, quality) = buildSampleVideo(videoUrl, title = "Cancel Test", size = 4096L)
 
         val downloadId = engine.startNewDownload(info, quality).getOrThrow()
         val entity = downloadRepository.getDownload(downloadId)!!
@@ -279,27 +315,7 @@ class DownloadEngineIntegrationTest {
     fun `server 500 error marks download failed cleanly`() = runTest {
         mockServer.enqueue(MockResponse().setResponseCode(500))
         val videoUrl = mockServer.url("/media/broken.mp4").toString()
-        val quality = VideoQuality(
-            id = "orig",
-            label = "Original Quality",
-            resolution = "Original",
-            format = "MP4",
-            mimeType = "video/mp4",
-            fileSizeBytes = 1024L,
-            estimatedTimeSeconds = 1L,
-            downloadUrl = videoUrl,
-        )
-        val info = VideoInformation(
-            sourceUrl = videoUrl,
-            normalizedUrl = videoUrl,
-            title = "Server Error Video",
-            sourceName = "Mock Host",
-            adapterType = "DirectMediaAdapter",
-            supportStatus = SourceSupportStatus.AUTHORIZED,
-            statusMessage = "Authorized",
-            qualities = listOf(quality),
-            isDownloadable = true,
-        )
+        val (info, quality) = buildSampleVideo(videoUrl, title = "Server Error Video", size = 1024L)
 
         val downloadId = engine.startNewDownload(info, quality).getOrThrow()
         val outcome = engine.executeDownload(downloadId)
@@ -308,5 +324,68 @@ class DownloadEngineIntegrationTest {
         val failedEntity = downloadRepository.getDownload(downloadId)!!
         assertEquals(DownloadStatus.FAILED, failedEntity.status)
         assertTrue(failedEntity.errorMessage?.contains("500") == true)
+    }
+
+    @Test
+    fun `completed view model filters by search query and sorts correctly`() = runTest {
+        @Suppress("OPT_IN_USAGE")
+        kotlinx.coroutines.Dispatchers.setMain(kotlinx.coroutines.Dispatchers.Unconfined)
+        try {
+            videoLibraryRepository.upsertVideo(
+                VideoEntity(
+                    id = "v1",
+                    downloadId = "d1",
+                    title = "Alpha Nature",
+                    fileName = "alpha_nature.mp4",
+                    resolution = "1080p",
+                    format = "MP4",
+                    fileSizeBytes = 5000L,
+                    localFileUri = "content://media/1",
+                    sourceName = "NatureHost",
+                    completedAt = 100L,
+                )
+            )
+            videoLibraryRepository.upsertVideo(
+                VideoEntity(
+                    id = "v2",
+                    downloadId = "d2",
+                    title = "Beta City Drone",
+                    fileName = "beta_city.mp4",
+                    resolution = "720p",
+                    format = "MP4",
+                    fileSizeBytes = 9000L,
+                    localFileUri = "content://media/2",
+                    sourceName = "DroneHost",
+                    completedAt = 200L,
+                )
+            )
+
+            val viewModel = CompletedViewModel(videoLibraryRepository, downloadRepository, storageHelper)
+
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                // Default DATE_DESC: Beta (200) before Alpha (100)
+                val initial = kotlinx.coroutines.withTimeout(3000) {
+                    viewModel.uiState.first { it.videos.size == 2 }
+                }
+                assertEquals("v2", initial.videos.first().id)
+
+                // Sort by NAME_ASC: Alpha before Beta
+                viewModel.setSortOption(VideoSortOption.NAME_ASC)
+                val sortedByName = kotlinx.coroutines.withTimeout(3000) {
+                    viewModel.uiState.first { it.sortOption == VideoSortOption.NAME_ASC && it.videos.size == 2 }
+                }
+                assertEquals("v1", sortedByName.videos.first().id)
+
+                // Search filters down to matching item
+                viewModel.setSearchQuery("Drone")
+                val filtered = kotlinx.coroutines.withTimeout(3000) {
+                    viewModel.uiState.first { it.searchQuery == "Drone" && it.videos.size == 1 }
+                }
+                assertEquals("v2", filtered.videos.first().id)
+            }
+        } finally {
+            @Suppress("OPT_IN_USAGE")
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
     }
 }

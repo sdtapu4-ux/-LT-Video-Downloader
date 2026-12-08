@@ -59,6 +59,15 @@ data class VideoEntity(
     val completedAt: Long = System.currentTimeMillis(),
 )
 
+@Entity(tableName = "download_queue")
+data class DownloadQueueEntity(
+    @PrimaryKey val downloadId: String,
+    val priority: Int = 0,
+    val queueState: String = "PENDING",
+    val enqueuedAt: Long = System.currentTimeMillis(),
+    val lastAttemptAt: Long = 0L,
+)
+
 @Entity(tableName = "settings")
 data class SettingsEntity(
     @PrimaryKey val id: Int = 1,
@@ -74,5 +83,6 @@ data class SettingsEntity(
     val enableLightingEffects: Boolean,
     val reducedMotion: Boolean,
     val batterySaverMode: Boolean,
+    val lowEndDeviceMode: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis(),
 )

@@ -33,6 +33,8 @@ class SettingsDataStore(private val context: Context) {
         val ENABLE_LIGHTING_EFFECTS = booleanPreferencesKey("enable_lighting_effects")
         val REDUCED_MOTION = booleanPreferencesKey("reduced_motion")
         val BATTERY_SAVER_MODE = booleanPreferencesKey("battery_saver_mode")
+        val LOW_END_DEVICE_MODE = booleanPreferencesKey("low_end_device_mode")
+        val PENDING_SHARED_INPUT = stringPreferencesKey("pending_shared_input")
     }
 
     val settingsFlow: Flow<AppSettings> = context.ltSettingsDataStore.data.map { prefs ->
@@ -55,7 +57,22 @@ class SettingsDataStore(private val context: Context) {
             enableLightingEffects = prefs[Keys.ENABLE_LIGHTING_EFFECTS] ?: true,
             reducedMotion = prefs[Keys.REDUCED_MOTION] ?: false,
             batterySaverMode = prefs[Keys.BATTERY_SAVER_MODE] ?: false,
+            lowEndDeviceMode = prefs[Keys.LOW_END_DEVICE_MODE] ?: false,
         )
+    }
+
+    val pendingSharedInputFlow: Flow<String?> = context.ltSettingsDataStore.data.map { prefs ->
+        prefs[Keys.PENDING_SHARED_INPUT]?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun setPendingSharedInput(rawInput: String?) {
+        context.ltSettingsDataStore.edit { prefs ->
+            if (rawInput.isNullOrBlank()) {
+                prefs.remove(Keys.PENDING_SHARED_INPUT)
+            } else {
+                prefs[Keys.PENDING_SHARED_INPUT] = rawInput.take(600)
+            }
+        }
     }
 
     suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
@@ -73,6 +90,7 @@ class SettingsDataStore(private val context: Context) {
                 enableLightingEffects = prefs[Keys.ENABLE_LIGHTING_EFFECTS] ?: true,
                 reducedMotion = prefs[Keys.REDUCED_MOTION] ?: false,
                 batterySaverMode = prefs[Keys.BATTERY_SAVER_MODE] ?: false,
+                lowEndDeviceMode = prefs[Keys.LOW_END_DEVICE_MODE] ?: false,
             )
             val updated = transform(current)
             prefs[Keys.THEME_MODE] = updated.themeMode.name
@@ -87,6 +105,7 @@ class SettingsDataStore(private val context: Context) {
             prefs[Keys.ENABLE_LIGHTING_EFFECTS] = updated.enableLightingEffects
             prefs[Keys.REDUCED_MOTION] = updated.reducedMotion
             prefs[Keys.BATTERY_SAVER_MODE] = updated.batterySaverMode
+            prefs[Keys.LOW_END_DEVICE_MODE] = updated.lowEndDeviceMode
         }
     }
 }

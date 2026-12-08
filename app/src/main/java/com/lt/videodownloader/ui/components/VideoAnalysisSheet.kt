@@ -365,8 +365,8 @@ private fun QualitySelectionCard(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "${quality.resolution} • ${quality.format}" +
-                            if (quality.supportsRange) " • Resumable" else "",
+                        text = "${quality.resolution} • ${quality.format} • " +
+                            if (quality.supportsRange) "Available (Resumable)" else "Available (Single Stream)",
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.textSecondary,
                     )
@@ -398,6 +398,8 @@ private fun RestrictedSourceContent(
     onDismiss: () -> Unit,
 ) {
     val colors = LTTheme.colors
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val isYouTube = videoInfo.supportStatus == com.lt.videodownloader.domain.model.SourceSupportStatus.RESTRICTED_YOUTUBE
     Glassmorphic3DCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -445,6 +447,22 @@ private fun RestrictedSourceContent(
             )
         }
         Spacer(modifier = Modifier.height(18.dp))
+        if (isYouTube) {
+            GlowingPrimaryButton(
+                text = "Open in Official YouTube App",
+                onClick = {
+                    val viewIntent = android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse(videoInfo.normalizedUrl),
+                    )
+                    runCatching { context.startActivity(viewIntent) }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_official_youtube_button"),
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
         GlassSecondaryButton(
             text = "Close",
             onClick = onDismiss,

@@ -3,10 +3,15 @@ package com.lt.videodownloader
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.lt.videodownloader.core.NetworkSecurityValidator
 import com.lt.videodownloader.core.SafeHttpExecutor
 import com.lt.videodownloader.core.UrlValidationResult
+import com.lt.videodownloader.data.local.AppDatabase
+import com.lt.videodownloader.data.local.SettingsDataStore
+import com.lt.videodownloader.data.repository.SharedLinkRepository
+import com.lt.videodownloader.domain.model.AppSettings
 import com.lt.videodownloader.domain.model.SharedLinkState
 import com.lt.videodownloader.domain.model.SourceSupportStatus
 import com.lt.videodownloader.domain.share.SharedLinkProcessor
@@ -14,8 +19,10 @@ import com.lt.videodownloader.domain.share.SharedLinkReceiver
 import com.lt.videodownloader.source.AuthorizedWebsiteAdapter
 import com.lt.videodownloader.source.DirectMediaAdapter
 import com.lt.videodownloader.source.OfficialApiAdapter
-import com.lt.videodownloader.source.UnsupportedSourceAdapter
-import com.lt.videodownloader.source.VideoSourceRegistry
+import com.lt.videodownloader.source.RestrictedSourceAdapter
+import com.lt.videodownloader.source.SourceAdapterRegistry
+import com.lt.videodownloader.source.SourceCategory
+import com.lt.videodownloader.source.SourceDetectionManager
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -35,14 +42,22 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36])
 class SharedLinkProcessorAndReceiverTest {
 
+    private lateinit var context: Context
+    private lateinit var database: AppDatabase
     private lateinit var mockServer: MockWebServer
     private lateinit var testSecurityValidator: NetworkSecurityValidator
     private lateinit var productionSecurityValidator: NetworkSecurityValidator
     private lateinit var processor: SharedLinkProcessor
-    private lateinit var registry: VideoSourceRegistry
+    private lateinit var detectionManager: SourceDetectionManager
+    private lateinit var registry: SourceAdapterRegistry
 
     @Before
     fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+
         mockServer = MockWebServer()
         mockServer.start()
 
@@ -53,25 +68,29 @@ class SharedLinkProcessorAndReceiverTest {
         val direct = DirectMediaAdapter(executor)
         val officialApi = OfficialApiAdapter(executor, testSecurityValidator)
         val website = AuthorizedWebsiteAdapter(executor, testSecurityValidator, direct)
-        val unsupported = UnsupportedSourceAdapter()
+        val restricted = RestrictedSourceAdapter(
+            httpExecutor = executor,
+            youtubeOEmbedEndpoint = mockServer.url("/oembed").toString(),
+        )
 
-        registry = VideoSourceRegistry(direct, officialApi, website, unsupported)
-        processor = SharedLinkProcessor(testSecurityValidator, registry)
+        registry = SourceAdapterRegistry(direct, officialApi, website, restricted, executor)
+        detectionManager = SourceDetectionManager(registry)
+        processor = SharedLinkProcessor(testSecurityValidator, detectionManager)
     }
 
     @After
     fun tearDown() {
         mockServer.shutdown()
+        database.close()
     }
 
     @Test
     fun `app name matches LT Video Downloader`() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("LT Video Downloader", context.getString(R.string.app_name))
     }
 
     @Test
-    fun `receiver extracts ACTION_SEND and prevents duplicate and history replay`() {
+    fun `receiver extracts ACTION_SEND, ACTION_SEND_MULTIPLE, ACTION_VIEW and blocks replay`() {
         val receiver = SharedLinkReceiver()
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -92,6 +111,15 @@ class SharedLinkProcessorAndReceiverTest {
             addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
         }
         assertNull(receiver.extractFromIntent(historyIntent))
+
+        // ACTION_SEND_MULTIPLE works
+        val multiIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "text/plain"
+            putStringArrayListExtra(Intent.EXTRA_TEXT, arrayListOf("https://cdn.example.org/multi_clip.mp4"))
+        }
+        val multi = receiver.extractFromIntent(multiIntent)
+        assertNotNull(multi)
+        assertEquals("https://cdn.example.org/multi_clip.mp4", multi!!.rawText)
 
         // ACTION_VIEW URL intent works
         val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://cdn.example.org/clip.mp4"))
@@ -122,11 +150,32 @@ class SharedLinkProcessorAndReceiverTest {
     }
 
     @Test
-    fun `youtube urls are recognized and restricted cleanly`() = runTest {
-        val state = processor.processSharedInput("Check out https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    fun `youtube urls fetch permitted oEmbed info and explain download restriction`() = runTest {
+        val oEmbedThumb = mockServer.url("/thumb/dQw4w9WgXcQ.jpg").toString()
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "title": "Public Creative Commons Showcase",
+                      "author_name": "LT Channel",
+                      "thumbnail_url": "$oEmbedThumb"
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val ytUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assertEquals(SourceCategory.RESTRICTED_SOURCE, detectionManager.detectCategory(ytUrl))
+
+        val state = processor.processSharedInput("Check out $ytUrl")
         assertTrue(state is SharedLinkState.Restricted)
         val restricted = state as SharedLinkState.Restricted
-        assertEquals("YouTube", restricted.videoInfo.sourceName)
+        assertTrue(restricted.videoInfo.sourceName.startsWith("YouTube"))
+        assertEquals("Public Creative Commons Showcase", restricted.videoInfo.title)
+        assertEquals(oEmbedThumb, restricted.videoInfo.thumbnailUrl)
         assertEquals(SourceSupportStatus.RESTRICTED_YOUTUBE, restricted.videoInfo.supportStatus)
         assertFalse(restricted.videoInfo.isDownloadable)
         assertTrue(restricted.videoInfo.qualities.isEmpty())
@@ -152,6 +201,55 @@ class SharedLinkProcessorAndReceiverTest {
         assertEquals(1, ready.videoInfo.qualities.size)
         assertEquals("1080p Full HD", ready.videoInfo.qualities.first().label)
         assertEquals(1048576L, ready.videoInfo.qualities.first().fileSizeBytes)
+    }
+
+    @Test
+    fun `authorized website detects HTML5 download link and filters protected manifests`() = runTest {
+        val mp4Url = mockServer.url("/public/trailer_720.mp4").toString()
+        val drmManifestUrl = mockServer.url("/protected/stream.m3u8").toString()
+        val html = """
+            <html>
+              <head>
+                <meta property="og:title" content="Open Source Documentary" />
+                <meta property="og:video" content="$drmManifestUrl" />
+              </head>
+              <body>
+                <a download href="$mp4Url">Download MP4</a>
+              </body>
+            </html>
+        """.trimIndent()
+
+        // HEAD check from AuthorizedWebsiteAdapter.canHandle
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html; charset=utf-8")
+        )
+        // GET HTML page
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/html; charset=utf-8")
+                .setBody(html)
+        )
+        // DirectMediaAdapter probe for mp4Url
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "video/mp4")
+                .setHeader("Content-Length", "2097152")
+                .setHeader("Accept-Ranges", "bytes")
+        )
+
+        val pageUrl = mockServer.url("/watch/doc").toString()
+        val state = processor.processSharedInput(pageUrl)
+
+        assertTrue(state is SharedLinkState.Ready)
+        val ready = state as SharedLinkState.Ready
+        assertEquals("AuthorizedWebsiteAdapter", ready.videoInfo.adapterType)
+        assertEquals("Open Source Documentary", ready.videoInfo.title)
+        assertEquals(1, ready.videoInfo.qualities.size)
+        assertEquals(mp4Url, ready.videoInfo.qualities.first().downloadUrl)
     }
 
     @Test
@@ -187,5 +285,51 @@ class SharedLinkProcessorAndReceiverTest {
         assertEquals("Sample Creative Commons Reel", ready.videoInfo.title)
         assertEquals(2, ready.videoInfo.qualities.size)
         assertEquals("720p HD", ready.selectedQuality?.label)
+    }
+
+    @Test
+    fun `shared link repository persists pending input and restores across restart`() = runTest {
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "video/mp4")
+                .setHeader("Content-Length", "524288")
+        )
+
+        val settingsDataStore = SettingsDataStore(context)
+        val repo1 = SharedLinkRepository(processor, testSecurityValidator, database.downloadDao(), settingsDataStore)
+        val url = mockServer.url("/videos/restore_clip.mp4").toString()
+
+        val initialState = repo1.analyzeSharedText(url)
+        assertTrue(initialState is SharedLinkState.Ready)
+
+        // Simulate new process instance using a fresh SharedLinkRepository backed by same DataStore
+        val repo2 = SharedLinkRepository(processor, testSecurityValidator, database.downloadDao(), settingsDataStore)
+        val restored = repo2.restorePendingSessionIfIdle()
+        assertTrue(restored is SharedLinkState.Ready)
+        assertEquals(url, (restored as SharedLinkState.Ready).videoInfo.sourceUrl)
+
+        repo2.clearCurrentAnalysis()
+        assertNull(repo2.restorePendingSessionIfIdle())
+    }
+
+    @Test
+    fun `lowEndDeviceMode disables heavy visuals and limits simultaneous downloads to 1`() {
+        val standard = AppSettings(
+            simultaneousDownloads = 3,
+            enable3DEffects = true,
+            enableLightingEffects = true,
+            lowEndDeviceMode = false,
+        )
+        assertTrue(standard.effective3DEnabled)
+        assertTrue(standard.effectiveLightingEnabled)
+        assertTrue(standard.effectiveAnimationsEnabled)
+        assertEquals(3, standard.effectiveSimultaneousDownloads)
+
+        val lowEnd = standard.copy(lowEndDeviceMode = true)
+        assertFalse(lowEnd.effective3DEnabled)
+        assertFalse(lowEnd.effectiveLightingEnabled)
+        assertFalse(lowEnd.effectiveAnimationsEnabled)
+        assertEquals(1, lowEnd.effectiveSimultaneousDownloads)
     }
 }

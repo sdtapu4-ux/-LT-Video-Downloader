@@ -300,6 +300,14 @@ fun SettingsScreen(
                     onCheckedChange = viewModel::setBatterySaverMode,
                     testTag = "switch_battery_saver",
                 )
+                Spacer(modifier = Modifier.height(10.dp))
+                SettingSwitchRow(
+                    title = "Low-end Device Mode",
+                    subtitle = "Disables heavy animations, limits concurrency to 1 & saves RAM",
+                    checked = settings.lowEndDeviceMode,
+                    onCheckedChange = viewModel::setLowEndDeviceMode,
+                    testTag = "switch_low_end_mode",
+                )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = "Animation Quality",

@@ -5,11 +5,11 @@ import com.lt.videodownloader.core.UrlValidationResult
 import com.lt.videodownloader.domain.model.DownloadError
 import com.lt.videodownloader.domain.model.SharedLinkState
 import com.lt.videodownloader.domain.model.SourceSupportStatus
-import com.lt.videodownloader.source.VideoSourceRegistry
+import com.lt.videodownloader.source.SourceDetectionManager
 
 class SharedLinkProcessor(
     private val securityValidator: NetworkSecurityValidator,
-    private val sourceRegistry: VideoSourceRegistry,
+    private val sourceDetectionManager: SourceDetectionManager,
 ) {
     fun extractAndValidateUrl(rawInput: String): UrlValidationResult {
         val extracted = securityValidator.extractUrlFromText(rawInput)
@@ -34,7 +34,7 @@ class SharedLinkProcessor(
                 return SharedLinkState.Error(error = error, rawInput = rawInput)
             }
             is UrlValidationResult.Valid -> {
-                val info = sourceRegistry.analyzeSource(validation.normalizedUrl)
+                val info = sourceDetectionManager.analyzeSource(validation.normalizedUrl)
                 return when (info.supportStatus) {
                     SourceSupportStatus.AUTHORIZED -> {
                         val defaultQuality = info.qualities.firstOrNull()

@@ -2,6 +2,7 @@ package com.lt.videodownloader.data.repository
 
 import com.lt.videodownloader.data.local.DownloadDao
 import com.lt.videodownloader.data.local.DownloadEntity
+import com.lt.videodownloader.data.local.DownloadQueueEntity
 import com.lt.videodownloader.data.local.SettingsEntity
 import com.lt.videodownloader.data.local.SettingsDataStore
 import com.lt.videodownloader.data.local.VideoEntity
@@ -36,6 +37,7 @@ class SettingsRepository(
                 enableLightingEffects = latest.enableLightingEffects,
                 reducedMotion = latest.reducedMotion,
                 batterySaverMode = latest.batterySaverMode,
+                lowEndDeviceMode = latest.lowEndDeviceMode,
             )
         )
     }
@@ -63,6 +65,7 @@ class DownloadRepository(
     val pausedDownloads: Flow<List<DownloadEntity>> = downloadDao.observeDownloadsByStatus(DownloadStatus.PAUSED)
     val completedDownloads: Flow<List<DownloadEntity>> = downloadDao.observeDownloadsByStatus(DownloadStatus.COMPLETED)
     val failedDownloads: Flow<List<DownloadEntity>> = downloadDao.observeDownloadsByStatus(DownloadStatus.FAILED)
+    val queueItems: Flow<List<DownloadQueueEntity>> = downloadDao.observeQueue()
 
     suspend fun getDownload(id: String): DownloadEntity? = downloadDao.getDownloadById(id)
 
@@ -87,7 +90,26 @@ class DownloadRepository(
 
     suspend fun getPausedDownloadsList(): List<DownloadEntity> = downloadDao.getPausedDownloads()
 
+    suspend fun enqueueQueueItem(downloadId: String, priority: Int = 0, state: String = "PENDING") {
+        downloadDao.upsertQueueItem(
+            DownloadQueueEntity(
+                downloadId = downloadId,
+                priority = priority,
+                queueState = state,
+            )
+        )
+    }
+
+    suspend fun updateQueueState(downloadId: String, state: String) {
+        downloadDao.updateQueueState(downloadId, state)
+    }
+
+    suspend fun getPendingQueueItems(): List<DownloadQueueEntity> = downloadDao.getPendingQueue()
+
+    suspend fun removeQueueItem(downloadId: String) = downloadDao.deleteQueueItem(downloadId)
+
     suspend fun deleteDownload(id: String) {
+        downloadDao.deleteQueueItem(id)
         downloadDao.deleteDownloadById(id)
         downloadDao.deleteVideoByDownloadId(id)
     }

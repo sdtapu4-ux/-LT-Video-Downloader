@@ -24,6 +24,11 @@ class SharedLinkReceiver {
                     ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
                     ?: intent.getStringExtra(Intent.EXTRA_SUBJECT)
             }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                intent.getStringArrayListExtra(Intent.EXTRA_TEXT)
+                    ?.firstOrNull { !it.isNullOrBlank() }
+                    ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+            }
             Intent.ACTION_VIEW -> intent.dataString
             else -> null
         }?.trim()

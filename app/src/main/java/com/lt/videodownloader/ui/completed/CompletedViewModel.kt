@@ -24,6 +24,7 @@ enum class VideoSortOption(val label: String) {
 data class CompletedUiState(
     val videos: List<VideoEntity> = emptyList(),
     val sortOption: VideoSortOption = VideoSortOption.DATE_DESC,
+    val searchQuery: String = "",
     val totalSizeBytes: Long = 0L,
 )
 
@@ -34,20 +35,33 @@ class CompletedViewModel(
 ) : ViewModel() {
 
     private val _sortOption = MutableStateFlow(VideoSortOption.DATE_DESC)
+    private val _searchQuery = MutableStateFlow("")
 
     val uiState: StateFlow<CompletedUiState> = combine(
         videoLibraryRepository.allVideos,
         _sortOption,
-    ) { videos, sort ->
+        _searchQuery,
+    ) { videos, sort, query ->
+        val trimmed = query.trim().lowercase()
+        val filtered = if (trimmed.isBlank()) {
+            videos
+        } else {
+            videos.filter {
+                it.title.lowercase().contains(trimmed) ||
+                    it.fileName.lowercase().contains(trimmed) ||
+                    it.sourceName.lowercase().contains(trimmed)
+            }
+        }
         val sorted = when (sort) {
-            VideoSortOption.DATE_DESC -> videos.sortedByDescending { it.completedAt }
-            VideoSortOption.NAME_ASC -> videos.sortedBy { it.fileName.lowercase() }
-            VideoSortOption.SIZE_DESC -> videos.sortedByDescending { it.fileSizeBytes }
+            VideoSortOption.DATE_DESC -> filtered.sortedByDescending { it.completedAt }
+            VideoSortOption.NAME_ASC -> filtered.sortedBy { it.fileName.lowercase() }
+            VideoSortOption.SIZE_DESC -> filtered.sortedByDescending { it.fileSizeBytes }
         }
         CompletedUiState(
             videos = sorted,
             sortOption = sort,
-            totalSizeBytes = videos.sumOf { it.fileSizeBytes },
+            searchQuery = query,
+            totalSizeBytes = filtered.sumOf { it.fileSizeBytes },
         )
     }.stateIn(
         scope = viewModelScope,
@@ -57,6 +71,10 @@ class CompletedViewModel(
 
     fun setSortOption(option: VideoSortOption) {
         _sortOption.value = option
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
     }
 
     fun deleteVideo(video: VideoEntity) {

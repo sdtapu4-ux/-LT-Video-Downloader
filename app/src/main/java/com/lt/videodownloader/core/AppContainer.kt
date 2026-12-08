@@ -14,8 +14,9 @@ import com.lt.videodownloader.downloader.DownloadScheduler
 import com.lt.videodownloader.source.AuthorizedWebsiteAdapter
 import com.lt.videodownloader.source.DirectMediaAdapter
 import com.lt.videodownloader.source.OfficialApiAdapter
-import com.lt.videodownloader.source.UnsupportedSourceAdapter
-import com.lt.videodownloader.source.VideoSourceRegistry
+import com.lt.videodownloader.source.RestrictedSourceAdapter
+import com.lt.videodownloader.source.SourceAdapterRegistry
+import com.lt.videodownloader.source.SourceDetectionManager
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -32,20 +33,27 @@ class AppContainer(context: Context) {
     val authorizedWebsiteAdapter: AuthorizedWebsiteAdapter by lazy {
         AuthorizedWebsiteAdapter(safeHttpExecutor, securityValidator, directMediaAdapter)
     }
-    val unsupportedSourceAdapter: UnsupportedSourceAdapter by lazy { UnsupportedSourceAdapter() }
+    val restrictedSourceAdapter: RestrictedSourceAdapter by lazy {
+        RestrictedSourceAdapter(httpExecutor = safeHttpExecutor)
+    }
 
-    val sourceRegistry: VideoSourceRegistry by lazy {
-        VideoSourceRegistry(
+    val sourceAdapterRegistry: SourceAdapterRegistry by lazy {
+        SourceAdapterRegistry(
             directMediaAdapter = directMediaAdapter,
             officialApiAdapter = officialApiAdapter,
             authorizedWebsiteAdapter = authorizedWebsiteAdapter,
-            unsupportedSourceAdapter = unsupportedSourceAdapter,
+            restrictedSourceAdapter = restrictedSourceAdapter,
+            httpExecutor = safeHttpExecutor,
         )
+    }
+
+    val sourceDetectionManager: SourceDetectionManager by lazy {
+        SourceDetectionManager(sourceAdapterRegistry)
     }
 
     val sharedLinkReceiver: SharedLinkReceiver by lazy { SharedLinkReceiver() }
     val sharedLinkProcessor: SharedLinkProcessor by lazy {
-        SharedLinkProcessor(securityValidator, sourceRegistry)
+        SharedLinkProcessor(securityValidator, sourceDetectionManager)
     }
 
     val settingsRepository: SettingsRepository by lazy {
@@ -58,7 +66,7 @@ class AppContainer(context: Context) {
         VideoLibraryRepository(database.downloadDao())
     }
     val sharedLinkRepository: SharedLinkRepository by lazy {
-        SharedLinkRepository(sharedLinkProcessor, securityValidator, database.downloadDao())
+        SharedLinkRepository(sharedLinkProcessor, securityValidator, database.downloadDao(), settingsDataStore)
     }
 
     val downloadScheduler: DownloadScheduler by lazy { DownloadScheduler(appContext) }

@@ -22,6 +22,13 @@ class DirectMediaAdapter(
         val fileName: String,
     )
 
+    private data class CachedProbe(
+        val value: ProbedMedia,
+        val timestampMillis: Long,
+    )
+
+    private val probeCache = java.util.concurrent.ConcurrentHashMap<String, CachedProbe>()
+
     override fun getSourceName(): String = "Direct Media Host"
 
     override suspend fun canHandle(url: String): Boolean = withContext(Dispatchers.IO) {
@@ -29,7 +36,7 @@ class DirectMediaAdapter(
         if (path.endsWith(".mp4") || path.endsWith(".webm") || path.endsWith(".m4v") || path.endsWith(".mov")) {
             return@withContext true
         }
-        if (path.endsWith(".json") || path.contains("/api/")) {
+        if (path.endsWith(".json") || path.contains("/api/") || path.endsWith(".m3u8") || path.endsWith(".mpd")) {
             return@withContext false
         }
         val probed = probeUrl(url) ?: return@withContext false
@@ -128,6 +135,12 @@ class DirectMediaAdapter(
     }
 
     private fun probeUrl(url: String): ProbedMedia? {
+        val cached = probeCache[url]
+        val now = System.currentTimeMillis()
+        if (cached != null && (now - cached.timestampMillis) < 10_000L) {
+            return cached.value
+        }
+
         try {
             val (finalUrl, headResponse) = httpExecutor.executeWithSafeRedirects(url, method = "HEAD")
             headResponse.use { resp ->
@@ -138,7 +151,9 @@ class DirectMediaAdapter(
                     val disposition = resp.header("Content-Disposition")
                     val name = extractFileName(disposition, finalUrl, resolveFormat(ct, finalUrl))
                     if (isSupportedVideoMime(ct) || hasVideoExtension(finalUrl)) {
-                        return ProbedMedia(finalUrl, ct, len, ranges, name)
+                        val probed = ProbedMedia(finalUrl, ct, len, ranges, name)
+                        probeCache[url] = CachedProbe(probed, now)
+                        return probed
                     }
                 }
             }
@@ -164,7 +179,9 @@ class DirectMediaAdapter(
                 val ranges = resp.code == 206 || resp.header("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
                 val disposition = resp.header("Content-Disposition")
                 val name = extractFileName(disposition, finalUrl, resolveFormat(ct, finalUrl))
-                ProbedMedia(finalUrl, ct, len, ranges, name)
+                val probed = ProbedMedia(finalUrl, ct, len, ranges, name)
+                probeCache[url] = CachedProbe(probed, now)
+                probed
             }
         } catch (_: Exception) {
             null
